@@ -1,2 +1,8 @@
 minimumReleaseAgeExclude:
   - cortico@0.2.21
+
+# pnpm 10+ 默认不放行依赖包的构建脚本；不显式批准的话，CI 里
+# pnpm install --frozen-lockfile 会以 ERR_PNPM_IGNORED_BUILDS 直接失败。
+# esbuild 需要跑 postinstall 才能装好平台原生二进制。
+onlyBuiltDependencies:
+  - esbuild
