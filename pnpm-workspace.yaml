@@ -1,8 +1,15 @@
 minimumReleaseAgeExclude:
   - cortico@0.2.21
 
-# pnpm 10+ 默认不放行依赖包的构建脚本；不显式批准的话，CI 里
-# pnpm install --frozen-lockfile 会以 ERR_PNPM_IGNORED_BUILDS 直接失败。
-# esbuild 需要跑 postinstall 才能装好平台原生二进制。
+# pnpm 11 默认开启 strictDepBuilds：未显式批准的依赖构建脚本会让
+# `pnpm install` 以 ERR_PNPM_IGNORED_BUILDS 直接失败退出。本机能过是因为
+# 全局配置里有 dangerouslyAllowAllBuilds，CI 没有这个豁免。
+# esbuild 需要跑 postinstall 才能装好对应平台的原生二进制。
+#
+# 键名分两套：pnpm 11.25+ 读 allowBuilds（包名 -> 布尔），较早的 11.x
+# 仍读 onlyBuiltDependencies（数组）。两个都写，免得被 CI 落到某个小版本上。
+allowBuilds:
+  esbuild: true
+
 onlyBuiltDependencies:
   - esbuild
