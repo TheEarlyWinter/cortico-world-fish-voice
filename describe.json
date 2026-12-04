@@ -1,0 +1,93 @@
+{
+  "tools": [
+    {
+      "name": "fish_voice_switch",
+      "description": "Switch the active Fish Audio voice preset, temporarily adjust speaking speed, list available presets, or silence ongoing speech.",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "select",
+              "hush"
+            ],
+            "description": "Action to perform: list presets, select a preset (and optionally set speed), or hush/silence playback immediately."
+          },
+          "presetId": {
+            "type": "string",
+            "description": "Target preset id when action is select."
+          },
+          "speed": {
+            "type": "number",
+            "minimum": 0.5,
+            "maximum": 2,
+            "description": "Optional speaking speed multiplier between 0.5 and 2.0."
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "tags": [
+        "speak"
+      ],
+      "summary": {
+        "zh": "列出或切换 Fish Audio 音色预设、微调语速，或立即静音。",
+        "en": "List or switch Fish Audio voice presets, adjust speed, or silence playback."
+      }
+    },
+    {
+      "name": "fish_speak",
+      "description": "Speak a line aloud via Fish Audio streaming TTS and return right as the first audio frame begins playing. Call immediately before pet_say ONLY when Audio-Bubble Sync Mode is enabled. CRITICAL: text MUST be an exact verbatim copy of the immediately following pet_say script (you may copy 【mood】/<action> tags verbatim; they are stripped automatically). Never summarize, paraphrase, or add extra sentences in pet_say, and never call fish_speak without a paired pet_say.",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": "string",
+            "description": "Exact verbatim copy of the following pet_say script (may include 【mood】/<action> tags). Do not shorten, rewrite, or omit tail sentences."
+          }
+        },
+        "required": [
+          "text"
+        ]
+      },
+      "tags": [
+        "speak"
+      ],
+      "summary": {
+        "zh": "仅在「音画同步模式」下于 pet_say 前调用，等首帧语音出声时放行后续气泡。",
+        "en": "Called before pet_say in Audio-Bubble Sync Mode so the bubble pops up right as audio begins."
+      }
+    }
+  ],
+  "events": [
+    {
+      "type": "fish-voice.state",
+      "description": {
+        "zh": "Fish Audio 语音可用状态或当前预设变化，随下一批事件送达。",
+        "en": "Fish Audio voice readiness or active preset changed; delivered with the next batch of events."
+      },
+      "trigger": "piggyback"
+    },
+    {
+      "type": "fish-voice.mode",
+      "description": {
+        "zh": "音画同步模式开关状态切换，通知桌宠调整 fish_speak / pet_say 调用顺序。",
+        "en": "Audio-bubble sync mode toggled; instructs the pet whether to call fish_speak before pet_say."
+      },
+      "trigger": "piggyback"
+    }
+  ],
+  "prompts": [
+    {
+      "key": "worlds.fish-voice.envPrompt",
+      "title": "Fish Audio 极速语音 · 环境提示词",
+      "role": "envPrompt",
+      "content": "## 语音（Fish Audio 极速流式）\n\n当前模式：{{fishVoice.mode}}（之后若收到 `[fish-voice.mode]` 事件，以最新的为准）。\n- 当模式为「极速抢跑模式」时：直接调用 `pet_say` 说话，系统会自动流式合成并朗读，**不要**调用 `fish_speak`。\n- 当模式为「音画同步模式」时：\n  1. 每次说话必须在**同一次回复里成对连发**：先调用 `fish_speak(text)`，紧接着调用 `pet_say(script)`，不要拆成两轮，也**严禁只调用 `fish_speak` 漏掉 `pet_say`**。\n  2. **一字不差铁律**：直接把你要发给 `pet_say` 的整段 `script` **原封不动一字不差**复制进 `fish_speak` 的 `text`（连 `【表情】` 和 `<动作>` 标记都可以直接原样带着，系统会自动剥离标记后再朗读）。**严禁写简短摘要版、严禁改词、严禁在 `pet_say` 里多加后半句或补语气词**；要改台词就两边一起改。\n  3. `fish_speak` 回执里的 `已同步开播：「…」` 是真正念出去的逐字文本；若收到偏离纠偏提示，下一句立刻严格逐字复制。\n  4. `pet_ask` 无需前置调用 `fish_speak`。\n\n当前音色：{{fishVoice.active}}；可用预设：{{fishVoice.presets}}；状态：{{fishVoice.state}}。\n仅当你想切换音色/语速，或需要立刻闭嘴静音时，调用 `fish_voice_switch`。\n\n### 情绪与声线\n\n台词里的 `【表情】` 和 `<动作>` 不用为语音做任何特殊处理：照形象词表正常写就行，系统会自动把其中的情绪词转成 Fish Audio 内联语气，并在这句命中某个预设的触发词时，只让当前这一句改用对应声线。你不需要、也不应该为了换声线去调 `fish_voice_switch`，更不要自己在台词里手写 `[angry]` 这类标签——写了会被当成台词念出来。\n- 一句只表达一种主情绪即可，不要在一句里堆叠互相冲突的情绪词。\n- 音画同步模式下，`【表情】` 和 `<动作>` 要连同正文一起原样复制进 `fish_speak`，否则念出来的语气会和气泡上的表情对不上。\n"
+    }
+  ]
+}

@@ -1,0 +1,77 @@
+{
+  "name": "cortico-world-fish-voice",
+  "version": "0.2.0",
+  "type": "module",
+  "description": "Ultra-low-latency Fish Audio streaming voice World for Cortico / Coopanion: true HTTP streaming, TLS prewarm, audio-bubble sync, and encrypted API key storage.",
+  "license": "MIT",
+  "author": "催花清雨",
+  "keywords": [
+    "cortico-world",
+    "cortico",
+    "coopanion",
+    "tts",
+    "fish-audio",
+    "voice",
+    "streaming"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "./src/index.ts",
+  "publishConfig": {
+    "access": "public"
+  },
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "displayName": "Fish Audio 极速语音",
+    "icon": "assets/icon.svg",
+    "locales": {
+      "zh": {
+        "displayName": "Fish Audio 极速语音",
+        "description": "Fish Audio 极速流式语音 World：支持 s3-pro-free、HTTP 首包直出、TLS 预热、音画同步防改词、气泡情绪/音色联动与多音色预设"
+      },
+      "en": {
+        "displayName": "Fish Audio Stream Voice",
+        "description": "Ultra-low-latency Fish Audio streaming voice World for Cortico / Coopanion with true HTTP streaming, TLS prewarm, audio-bubble sync mode, emotion/preset routing, and encrypted key storage."
+      }
+    },
+    "tags": [
+      "voice",
+      "internet",
+      "requires-key",
+      "external-setup",
+      "companion"
+    ],
+    "webUiClient": "dist/webui.js",
+    "webUiStyle": "dist/webui.css",
+    "describe": "describe.json"
+  },
+  "files": [
+    "assets",
+    "dist",
+    "src",
+    "ENV_PROMPT.md",
+    "describe.json",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/build-webui.mjs",
+    "describe": "node scripts/generate-describe.mjs",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.web.json --noEmit",
+    "test": "vitest run",
+    "check:publish": "pnpm run build && pnpm run describe && pnpm run typecheck && pnpm test",
+    "prepack": "pnpm run build && pnpm run describe"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.18.2",
+    "cortico": "^0.2.21",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.2",
+    "vitest": "^3.0.0"
+  }
+}

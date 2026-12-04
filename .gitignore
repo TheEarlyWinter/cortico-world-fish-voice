@@ -1,0 +1,24 @@
+# 依赖
+node_modules/
+
+# 打包产物（dist/ 与 describe.json 刻意纳入版本管理，克隆即可直接用）
+*.tgz
+
+# 日志与临时文件
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# 本地凭据：Fish Audio API Key 走 Coopanion 的 secrets 目录，这里只是兜底
+.env
+.env.*
+secrets/
+
+# 测试与覆盖率
+coverage/
