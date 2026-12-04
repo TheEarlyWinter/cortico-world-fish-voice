@@ -46,6 +46,9 @@ type StreamEvent = Parameters<OutputTap['onEvent']>[0];
 export const STATE_EVENT = 'fish-voice.state';
 export const MODE_EVENT = 'fish-voice.mode';
 const SYNC_WAIT_MAX_MS = 4000;
+const SYNC_BUDGET_TTL_MS = 30_000;
+const RECENT_UNPAIRED_TTL_MS = 25_000;
+const SPLIT_ROUND_NUDGE_COOLDOWN_MS = 60_000;
 const ENV_PROMPT_PATH = fileURLToPath(new URL('../ENV_PROMPT.md', import.meta.url));
 
 /** 将文本去除舞台动作标签、空白及标点后提取纯文字，用于比对 fish_speak 与 pet_say 是否改词偏离。 */
@@ -106,6 +109,14 @@ interface SyncSpeakRecord {
   linked: boolean;
 }
 
+interface UnpairedFishSpeak {
+  roundId: number;
+  at: number;
+  cleaned: string;
+  norm: string;
+  chunkNorms: string[];
+}
+
 interface TrackedCall {
   id: string;
   toolName: string;
@@ -116,6 +127,8 @@ interface TrackedCall {
   /** 本条调用内生效的情绪声线；新情绪词元出现时被覆盖，无新标签则继续沿用。 */
   currentPresetId: string | null;
   syncRecord?: SyncSpeakRecord;
+  unpairedRecord?: UnpairedFishSpeak;
+  pairedFishSpeak?: UnpairedFishSpeak;
   extractor: JsonStringFieldExtractor;
   chunker: SentenceChunker;
 }
@@ -128,10 +141,12 @@ export class FishVoiceWorld implements World {
   private readonly speaker: StreamSpeaker;
   private appliedSyncBubble: boolean;
   private syncTimer: ReturnType<typeof setInterval> | null = null;
-  private roundSyncSkipCount = 0;
+  private currentRoundId = 0;
+  private lastSplitRoundNudgeAt = 0;
   private readonly pendingSyncSpeaks: SyncSpeakRecord[] = [];
   private readonly roundSpokenByPetSay = new Set<string>();
-  private readonly roundFishSpeakTexts: Array<{ cleaned: string; norm: string }> = [];
+  private readonly pendingUnpairedFishSpeaks: UnpairedFishSpeak[] = [];
+  private readonly recentUnpairedChunkNorms: Array<{ norm: string; at: number }> = [];
 
   constructor(opts: FishVoiceWorldOptions) {
     this.opts = opts;
@@ -251,20 +266,25 @@ export class FishVoiceWorld implements World {
     if (this.pendingSyncSpeaks.length > 0) {
       const pending = this.pendingSyncSpeaks.shift()!;
       await raceTimeout(pending.firstAudio, SYNC_WAIT_MAX_MS);
-      return `已同步开播：「${cleaned}」。紧接着的 pet_say 正文必须与这段一字不差（可带表情动作标签，严禁增删改词）。`;
+      return `已同步开播：「${cleaned}」。（请与 pet_say 在同一轮连发且正文一字不差，勿拆成两轮等回执）`;
     }
 
     if (this.roundSpokenByPetSay.has(cleaned)) {
       return '本句已朗读，无需重复。';
     }
 
-    this.roundSyncSkipCount += 1;
-    this.roundFishSpeakTexts.push({ cleaned, norm: normalizeForDriftCheck(cleaned) });
     const chunker = new SentenceChunker({
       minChars: this.opts.cfg.chunkMinChars,
       maxChars: this.opts.cfg.chunkMaxChars,
     });
     const chunks = [...chunker.pushTagged(rawText), ...chunker.flushTagged()];
+    this.pendingUnpairedFishSpeaks.push({
+      roundId: this.currentRoundId,
+      at: Date.now(),
+      cleaned,
+      norm: normalizeForDriftCheck(cleaned),
+      chunkNorms: chunks.map((c) => normalizeForDriftCheck(c.cleanText)).filter(Boolean),
+    });
     const holder: { currentPresetId: string | null } = { currentPresetId: null };
     let firstPromise: Promise<void> | null = null;
     for (const chunk of chunks) {
@@ -277,7 +297,7 @@ export class FishVoiceWorld implements World {
     if (firstPromise) {
       await raceTimeout(firstPromise, SYNC_WAIT_MAX_MS);
     }
-    return `已同步开播：「${cleaned}」。紧接着的 pet_say 正文必须与这段一字不差（可带表情动作标签，严禁增删改词）。`;
+    return `已同步开播：「${cleaned}」。（请与 pet_say 在同一轮连发且正文一字不差，勿拆成两轮等回执）`;
   }
 
   /**
@@ -367,6 +387,23 @@ export class FishVoiceWorld implements World {
       if (entry.isFishSpeak && this.roundSpokenByPetSay.has(chunk.cleanText)) {
         return;
       }
+      if (!entry.isFishSpeak && entry.toolName === 'pet_say') {
+        this.pruneStaleSyncState();
+        const chunkNorm = normalizeForDriftCheck(chunk.cleanText);
+        if (chunkNorm) {
+          const hitIdx = this.recentUnpairedChunkNorms.findIndex((item) => item.norm === chunkNorm);
+          if (hitIdx >= 0) {
+            this.recentUnpairedChunkNorms.splice(hitIdx, 1);
+            return;
+          }
+        }
+      }
+      if (entry.isFishSpeak && entry.unpairedRecord) {
+        const chunkNorm = normalizeForDriftCheck(chunk.cleanText);
+        if (chunkNorm) {
+          entry.unpairedRecord.chunkNorms.push(chunkNorm);
+        }
+      }
       const p = this.speaker.enqueue(chunk.cleanText, this.routeChunkOptions(entry, chunk));
       if (entry.syncRecord && !entry.syncRecord.linked) {
         entry.syncRecord.linked = true;
@@ -404,8 +441,8 @@ export class FishVoiceWorld implements World {
         }
         const petCleaned = cleanSpeechText(entry.rawAccumulated);
         const petNorm = normalizeForDriftCheck(petCleaned);
-        const spoken = this.roundFishSpeakTexts.shift();
-        if (spoken && petNorm && petNorm !== spoken.norm && this.host) {
+        const spoken = entry.pairedFishSpeak;
+        if (spoken && spoken.norm && petNorm && petNorm !== spoken.norm && this.host) {
           void this.host.pushEvent(
             {
               type: MODE_EVENT,
@@ -414,6 +451,24 @@ export class FishVoiceWorld implements World {
               origin: 'internal',
               senderKey: this.id,
               text: `台词偏离纠偏：刚才 fish_speak 念的是「${spoken.cleaned}」，但 pet_say 显示的是「${petCleaned}」，字和声音对不上！下次必须把 pet_say 的整段 script 原封不动一字不差复制进 fish_speak（连【表情】<动作>一起复制就行，系统会自动剥离），绝不许改词、缩写或扩写后半句。`,
+            },
+            { trigger: 'piggyback' },
+          );
+        } else if (
+          spoken &&
+          spoken.roundId !== this.currentRoundId &&
+          this.host &&
+          Date.now() - this.lastSplitRoundNudgeAt >= SPLIT_ROUND_NUDGE_COOLDOWN_MS
+        ) {
+          this.lastSplitRoundNudgeAt = Date.now();
+          void this.host.pushEvent(
+            {
+              type: MODE_EVENT,
+              ts: new Date().toISOString(),
+              source: this.id,
+              origin: 'internal',
+              senderKey: this.id,
+              text: '调用方式提示：刚才你把 fish_speak 和 pet_say 拆成了两轮调用，导致气泡晚了几秒才弹出。下次请在同一轮回复里连续发出 fish_speak 和 pet_say，不要等 fish_speak 回执再发 pet_say。',
             },
             { trigger: 'piggyback' },
           );
@@ -445,8 +500,9 @@ export class FishVoiceWorld implements World {
           entry.syncRecord.resolveReady();
         }
         const cleaned = cleanSpeechText(entry.rawAccumulated);
-        if (cleaned) {
-          this.roundFishSpeakTexts.push({ cleaned, norm: normalizeForDriftCheck(cleaned) });
+        if (cleaned && entry.unpairedRecord) {
+          entry.unpairedRecord.cleaned = cleaned;
+          entry.unpairedRecord.norm = normalizeForDriftCheck(cleaned);
         }
       }
       if (!entry.isFishSpeak && entry.toolName === 'pet_say') {
@@ -458,13 +514,21 @@ export class FishVoiceWorld implements World {
       tracked.delete(entry.id);
     };
 
-    const resetRoundSync = (): void => {
+    const resetForNewRound = (): void => {
       for (const rec of this.pendingSyncSpeaks.splice(0)) {
         rec.resolveReady();
       }
       this.roundSpokenByPetSay.clear();
-      this.roundFishSpeakTexts.length = 0;
-      this.roundSyncSkipCount = 0;
+      this.pruneStaleSyncState();
+    };
+
+    const resetAllSync = (): void => {
+      for (const rec of this.pendingSyncSpeaks.splice(0)) {
+        rec.resolveReady();
+      }
+      this.roundSpokenByPetSay.clear();
+      this.pendingUnpairedFishSpeaks.length = 0;
+      this.recentUnpairedChunkNorms.length = 0;
     };
 
     const lookupEntry = (itemId?: string, outputIndex?: number): TrackedCall | undefined => {
@@ -482,7 +546,8 @@ export class FishVoiceWorld implements World {
       onEvent: (event: StreamEvent) => {
         if (event.type === 'response.created') {
           this.syncModeChange();
-          resetRoundSync();
+          this.currentRoundId += 1;
+          resetForNewRound();
           this.speaker.prewarm(event.type);
           return;
         }
@@ -505,6 +570,8 @@ export class FishVoiceWorld implements World {
           let isFishSpeak = false;
           let auditOnly = false;
           let syncRecord: SyncSpeakRecord | undefined;
+          let unpairedRecord: UnpairedFishSpeak | undefined;
+          let pairedFishSpeak: UnpairedFishSpeak | undefined;
 
           if (item.name === 'fish_speak') {
             if (!this.opts.cfg.syncBubble) return;
@@ -516,10 +583,18 @@ export class FishVoiceWorld implements World {
             });
             syncRecord = { firstAudio, resolveReady, linked: false };
             this.pendingSyncSpeaks.push(syncRecord);
-            this.roundSyncSkipCount += 1;
+            unpairedRecord = {
+              roundId: this.currentRoundId,
+              at: Date.now(),
+              cleaned: '',
+              norm: '',
+              chunkNorms: [],
+            };
+            this.pendingUnpairedFishSpeaks.push(unpairedRecord);
           } else if (item.name === 'pet_say') {
-            if (this.opts.cfg.syncBubble && this.roundSyncSkipCount > 0) {
-              this.roundSyncSkipCount -= 1;
+            this.pruneStaleSyncState();
+            if (this.opts.cfg.syncBubble && this.pendingUnpairedFishSpeaks.length > 0) {
+              pairedFishSpeak = this.pendingUnpairedFishSpeaks.shift()!;
               targetKey = 'script';
               auditOnly = true;
             } else {
@@ -543,6 +618,8 @@ export class FishVoiceWorld implements World {
             rawAccumulated: '',
             currentPresetId: null,
             ...(syncRecord ? { syncRecord } : {}),
+            ...(unpairedRecord ? { unpairedRecord } : {}),
+            ...(pairedFishSpeak ? { pairedFishSpeak } : {}),
             extractor: new JsonStringFieldExtractor(targetKey),
             chunker: new SentenceChunker({
               minChars: this.opts.cfg.chunkMinChars,
@@ -588,10 +665,41 @@ export class FishVoiceWorld implements World {
       onAbort: (reason: string) => {
         tracked.clear();
         indexToId.clear();
-        resetRoundSync();
+        resetAllSync();
         this.speaker.hush(reason || 'abort');
       },
     };
+  }
+
+  private pruneStaleSyncState(now = Date.now()): void {
+    while (
+      this.pendingUnpairedFishSpeaks.length > 0 &&
+      now - this.pendingUnpairedFishSpeaks[0]!.at > SYNC_BUDGET_TTL_MS
+    ) {
+      this.pendingUnpairedFishSpeaks.shift();
+    }
+    while (
+      this.recentUnpairedChunkNorms.length > 0 &&
+      now - this.recentUnpairedChunkNorms[0]!.at > RECENT_UNPAIRED_TTL_MS
+    ) {
+      this.recentUnpairedChunkNorms.shift();
+    }
+  }
+
+  onTurnEnded(): void {
+    for (const rec of this.pendingSyncSpeaks.splice(0)) {
+      rec.resolveReady();
+    }
+    const now = Date.now();
+    for (const unpaired of this.pendingUnpairedFishSpeaks.splice(0)) {
+      const uniqueNorms = new Set<string>(unpaired.chunkNorms);
+      if (unpaired.norm) uniqueNorms.add(unpaired.norm);
+      for (const norm of uniqueNorms) {
+        if (norm) this.recentUnpairedChunkNorms.push({ norm, at: now });
+      }
+    }
+    this.roundSpokenByPetSay.clear();
+    this.pruneStaleSyncState(now);
   }
 
   async start(host: WorldHost): Promise<void> {
@@ -611,8 +719,8 @@ export class FishVoiceWorld implements World {
       rec.resolveReady();
     }
     this.roundSpokenByPetSay.clear();
-    this.roundFishSpeakTexts.length = 0;
-    this.roundSyncSkipCount = 0;
+    this.pendingUnpairedFishSpeaks.length = 0;
+    this.recentUnpairedChunkNorms.length = 0;
     this.speaker.hush('world_stop');
     this.host = null;
     this.runtimeSpeedOverride = null;

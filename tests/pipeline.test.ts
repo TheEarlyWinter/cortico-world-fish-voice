@@ -1276,4 +1276,179 @@ describe('Module 6: Audio-Bubble Sync Mode (syncBubble)', () => {
       await world.stop();
     }
   });
+
+  it('two-round split (syncBubble=true): fish_speak in Round 1 + pet_say in Round 2 speaks ONCE and nudges single-round emission', async () => {
+    const dir = makeTempDir();
+    const cfg = FISH_VOICE.defaults();
+    cfg.enabled = true;
+    cfg.syncBubble = true;
+    cfg.enableEmotionTags = false;
+    cfg.pauseMs = 0;
+
+    const keyStore = new FishKeyStore({ dataDir: dir });
+    keyStore.save('sk-fish-twoRoundSplit123456');
+
+    const spoken: string[] = [];
+    const pushedEvents: Array<{ event: { type: string; text?: string }; opts?: { trigger?: string } }> = [];
+
+    const world = new FishVoiceWorld({
+      cfg,
+      dataDir: dir,
+      keyStore,
+      persist: () => {},
+      player: {
+        isAvailable: () => true,
+        stop: () => {},
+        play: async () => {},
+      },
+      synthImpl: async (req) => {
+        spoken.push(req.text);
+        return { audio: VALID_MP3, format: 'mp3', elapsedMs: 5 };
+      },
+    });
+
+    await world.start({
+      pushEvent: (async (e, opts) => {
+        pushedEvents.push({ event: e, opts });
+        return { ...e, cursor: 1, origin: 'internal' } as never;
+      }) as WorldHost['pushEvent'],
+    } as unknown as WorldHost);
+
+    try {
+      const tap = world.outputTap()!;
+      const speakTool = world.tools().find((t) => t.name === 'fish_speak')!;
+
+      // Round 1: 模型只发 fish_speak，等回执
+      tap.onEvent({ type: 'response.created', sequence_number: 1 } as unknown as StreamEvent);
+      tap.onEvent(makeCallAdded('fc_r1_speak', 0, 'fish_speak'));
+      tap.onEvent({
+        type: 'response.function_call_arguments.done',
+        sequence_number: 2,
+        item_id: 'fc_r1_speak',
+        output_index: 0,
+        arguments: JSON.stringify({ text: '来了来了，刚下完一盘棋呢。' }),
+      } as StreamEvent);
+      tap.onRoundEnd?.();
+      await speakTool.handler({ text: '来了来了，刚下完一盘棋呢。' }, dummyCtx);
+
+      // Round 2: 同一 Turn 的第二轮（新的 response.created），模型再发同文案 pet_say
+      tap.onEvent({ type: 'response.created', sequence_number: 3 } as unknown as StreamEvent);
+      tap.onEvent(makeCallAdded('fc_r2_say', 0, 'pet_say'));
+      tap.onEvent({
+        type: 'response.function_call_arguments.done',
+        sequence_number: 4,
+        item_id: 'fc_r2_say',
+        output_index: 0,
+        arguments: JSON.stringify({ script: '【pout】来了来了，刚下完一盘棋呢。' }),
+      } as StreamEvent);
+      tap.onRoundEnd?.();
+      world.onTurnEnded();
+
+      await vi.waitFor(() => {
+        expect(spoken).toEqual(['来了来了，刚下完一盘棋呢。']);
+        expect(pushedEvents).toHaveLength(1);
+      });
+      expect(pushedEvents[0]?.event.type).toBe(MODE_EVENT);
+      expect(pushedEvents[0]?.opts?.trigger).toBe('piggyback');
+      expect(pushedEvents[0]?.event.text).toContain('拆成了两轮调用');
+
+      await new Promise((r) => setTimeout(r, 25));
+      expect(spoken).toHaveLength(1);
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it('onTurnEnded() prevents false mute on different text while deduplicating immediate identical orphan pet_say once', async () => {
+    const dir = makeTempDir();
+    const cfg = FISH_VOICE.defaults();
+    cfg.enabled = true;
+    cfg.syncBubble = true;
+    cfg.enableEmotionTags = false;
+    cfg.pauseMs = 0;
+
+    const keyStore = new FishKeyStore({ dataDir: dir });
+    keyStore.save('sk-fish-turnBoundary123456');
+
+    const spoken: string[] = [];
+    const world = new FishVoiceWorld({
+      cfg,
+      dataDir: dir,
+      keyStore,
+      persist: () => {},
+      player: {
+        isAvailable: () => true,
+        stop: () => {},
+        play: async () => {},
+      },
+      synthImpl: async (req) => {
+        spoken.push(req.text);
+        return { audio: VALID_MP3, format: 'mp3', elapsedMs: 5 };
+      },
+    });
+
+    const tap = world.outputTap()!;
+
+    // Turn 1: 只调了 fish_speak（忘了 pet_say），然后 Turn 结束
+    tap.onEvent({ type: 'response.created', sequence_number: 1 } as unknown as StreamEvent);
+    tap.onEvent(makeCallAdded('fc_t1', 0, 'fish_speak'));
+    tap.onEvent({
+      type: 'response.function_call_arguments.done',
+      sequence_number: 2,
+      item_id: 'fc_t1',
+      output_index: 0,
+      arguments: JSON.stringify({ text: '第一句没配气泡的语音。' }),
+    } as StreamEvent);
+    tap.onRoundEnd?.();
+    world.onTurnEnded();
+
+    await vi.waitFor(() => {
+      expect(spoken).toEqual(['第一句没配气泡的语音。']);
+    });
+
+    // Turn 2: 若下一轮马上发完全一样的 pet_say，一次性去重不重念；不同台词照常朗读
+    tap.onEvent({ type: 'response.created', sequence_number: 3 } as unknown as StreamEvent);
+    tap.onEvent(makeCallAdded('fc_t2_dup', 0, 'pet_say'));
+    tap.onEvent({
+      type: 'response.function_call_arguments.done',
+      sequence_number: 4,
+      item_id: 'fc_t2_dup',
+      output_index: 0,
+      arguments: JSON.stringify({ script: '第一句没配气泡的语音。' }),
+    } as StreamEvent);
+    tap.onEvent(makeCallAdded('fc_t2_new', 1, 'pet_say'));
+    tap.onEvent({
+      type: 'response.function_call_arguments.done',
+      sequence_number: 5,
+      item_id: 'fc_t2_new',
+      output_index: 1,
+      arguments: JSON.stringify({ script: '这句新台词不能被误静音。' }),
+    } as StreamEvent);
+    tap.onRoundEnd?.();
+    world.onTurnEnded();
+
+    await vi.waitFor(() => {
+      expect(spoken).toEqual(['第一句没配气泡的语音。', '这句新台词不能被误静音。']);
+    });
+
+    // Turn 3: 一次性去重记录已消费，之后再主动说同样的话应正常发声
+    tap.onEvent({ type: 'response.created', sequence_number: 6 } as unknown as StreamEvent);
+    tap.onEvent(makeCallAdded('fc_t3_again', 0, 'pet_say'));
+    tap.onEvent({
+      type: 'response.function_call_arguments.done',
+      sequence_number: 7,
+      item_id: 'fc_t3_again',
+      output_index: 0,
+      arguments: JSON.stringify({ script: '第一句没配气泡的语音。' }),
+    } as StreamEvent);
+    tap.onRoundEnd?.();
+
+    await vi.waitFor(() => {
+      expect(spoken).toEqual([
+        '第一句没配气泡的语音。',
+        '这句新台词不能被误静音。',
+        '第一句没配气泡的语音。',
+      ]);
+    });
+  });
 });
